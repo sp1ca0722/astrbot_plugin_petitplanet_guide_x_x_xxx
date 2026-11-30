@@ -25,6 +25,13 @@ pip install -r requirements.txt
 | `onebot`（默认） | OneBot（NapCat 等），不渲染 Markdown，回复会自动去掉这些标记，只留文字内容 |
 | `qq_official` | QQ 官方机器人，回复支持 Markdown |
 
+倒计时的两个时间点也可以在配置里改（均按北京时间 UTC+8 解释，填错或留空时用内置默认值）：
+
+| 配置项 | 说明 | 默认值 |
+| --- | --- | --- |
+| `countdown_server_open_at` | 开服时间 | `2026-12-04 10:00:00` |
+| `countdown_predownload_at` | 预下载开启时间 | `2026-12-01 10:00:00` |
+
 
 ### 命令：
 

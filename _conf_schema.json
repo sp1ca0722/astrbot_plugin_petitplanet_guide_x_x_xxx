@@ -12,5 +12,17 @@
       "OneBot（纯文本）",
       "QQ 官方机器人（Markdown）"
     ]
+  },
+  "countdown_server_open_at": {
+    "description": "开服时间",
+    "type": "string",
+    "hint": "按北京时间（UTC+8）解释，格式：2026-12-04 10:00:00。填错或留空时使用内置默认值。",
+    "default": "2026-12-04 10:00:00"
+  },
+  "countdown_predownload_at": {
+    "description": "预下载开启时间",
+    "type": "string",
+    "hint": "按北京时间（UTC+8）解释，格式：2026-12-01 10:00:00。填错或留空时使用内置默认值。",
+    "default": "2026-12-01 10:00:00"
   }
 }

@@ -54,8 +54,8 @@ COOKER_ASSETS = {
 }
 CARD_NOTE_TEXT = "该信息来自于三测"
 # 卡片消息里最多列几个「其它的菜」（防止一次刷出几十个名字）。
-# 指令按钮每行最多 5 个、最多 5 行，这里取 10 正好两行。
-CARD_HINT_LIMIT = 10
+# 按钮现在是一菜一行（见 CARD_BUTTON_PER_ROW），一行太长会刷屏，所以只取前 3 个。
+CARD_HINT_LIMIT = 3
 
 # ---- QQ 官方：一条消息里「内嵌图 + 指令按钮」----
 # 图片会被发成富媒体（msg_type=7）并剥掉 markdown 字段，导致 ** 显示成原样。
@@ -71,9 +71,9 @@ CARD_MEDIA_FILE_NAME = "card.jpg"
 CARD_MEDIA_CONTENT_TYPE = "image/jpeg"
 CARD_OUTPUT_EXT = ".jpg"  # 渲染产物扩展名，要与上面的 Content-Type 一致
 CARD_MEDIA_MAX_BYTES = 10 * 1024 * 1024  # 官方单张上限
-CARD_BUTTON_PER_ROW = 5  # 官方：每行最多 5 个
-CARD_BUTTON_MAX_ROWS = 5  # 官方：最多 5 行
-CARD_BUTTON_LABEL_MAX = 12  # 按钮文字太长会被截断，这里自己先截
+CARD_BUTTON_PER_ROW = 1  # 一菜一行：整行宽度的按钮更容易点，可读性也好
+CARD_BUTTON_MAX_ROWS = 3  # 最多 3 行（官方上限是每行 5 个、最多 5 行）
+CARD_BUTTON_LABEL_MAX = 20  # 一菜一行时横向够宽，不容易截断，放宽到 20 字
 # 素材引用缓存条数上限。官方配额是 100 张，而菜有 104 道，留点余量取 90。
 # 缓存落盘（media_cache.json）：qqbot-media 引用有效期是 90 天（滑动），
 # 存到磁盘后插件重启也不用重新上传，直接省掉 prepare/PUT/complete 约 1.45s。
@@ -123,15 +123,24 @@ COUNTDOWN_DETAIL_FLAGS = {
 }
 
 # 开服倒计时：固定按北京时间（UTC+8）算，不依赖服务器时区（容器里常是 UTC）
-SERVER_OPEN_AT = datetime(2026, 12, 4, 10, 0, tzinfo=timezone(timedelta(hours=8)))
-# 预下载开启时间：12/1 10:00，同样按北京时间
-PREDOWNLOAD_AT = datetime(2026, 12, 1, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+BEIJING_TZ = timezone(timedelta(hours=8))
+# 两个时间点的默认值（_conf_schema.json 里可以用 countdown_server_open_at /
+# countdown_predownload_at 覆盖，格式「YYYY-MM-DD HH:MM:SS」，按北京时间解释）
+SERVER_OPEN_AT = datetime(2026, 12, 4, 10, 0, tzinfo=BEIJING_TZ)  # 开服
+PREDOWNLOAD_AT = datetime(2026, 12, 1, 10, 0, tzinfo=BEIJING_TZ)  # 预下载开启
 # 提示还剩不到一天时精确到时分秒，否则只报天数
 COUNTDOWN_SECONDS_PER_DAY = 24 * 60 * 60
 # 剩余不足 3 小时时，额外提示一句可能提前开服
 COUNTDOWN_SECONDS_BEFORE_HINT = 3 * 60 * 60
-# 显示预下载提示的截止时间：开服前 3 小时（也就是提醒可能提前开服的时间点）
-PREDOWNLOAD_SHOW_UNTIL = SERVER_OPEN_AT - timedelta(seconds=COUNTDOWN_SECONDS_BEFORE_HINT)
+# 配置里时间字符串支持的写法（NFKC 归一化后全角会被转成半角）
+CONFIG_DATETIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+)
 # 倒计时配图（GIF 表情包）：放在 assets/countdown 下，每次随机抽一张
 COUNTDOWN_IMAGE_DIR = os.path.join(PLUGIN_DIR, "assets", "countdown")
 COUNTDOWN_IMAGE_EXTS = (".gif",)
@@ -265,6 +274,20 @@ def is_detailed_arg(arg) -> bool:
     return squash(arg).lower() in COUNTDOWN_DETAIL_FLAGS
 
 
+def parse_config_datetime(value) -> datetime | None:
+    """把配置里的时间字符串解析成北京时间；空值或格式不认识时返回 None（用默认值）。"""
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return None
+    for fmt in CONFIG_DATETIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=BEIJING_TZ)
+        except ValueError:
+            continue
+    logger.warning(f"倒计时时间配置格式不对，已忽略：{text!r}")
+    return None
+
+
 def format_remaining_span(
     left: int, now: datetime, target: datetime, detailed: bool = False
 ) -> str:
@@ -285,38 +308,51 @@ def format_remaining_span(
     return span + f"{hours}小时{minutes}分{seconds}秒"
 
 
-def build_predownload_text(now: datetime) -> str:
+def build_predownload_text(
+    now: datetime, predownload_at: datetime, show_until: datetime
+) -> str:
     """生成预下载提示，放到开服倒计时的下一行。
 
     只报剩余天数（不显示时分秒），当天还没开启时写「今天」；
     开启后只说一句「预下载已经开启！」（不统计已开启多久）；
-    到开服前 3 小时（提醒可能提前开服的时间点）就不再显示。
+    到 show_until（开服前 3 小时，提醒可能提前开服的时间点）就不再显示。
     """
-    if now >= PREDOWNLOAD_SHOW_UNTIL:
+    if now >= show_until:
         return ""
-    if now >= PREDOWNLOAD_AT:
+    if now >= predownload_at:
         return "\n预下载已经开启！"
-    days = (PREDOWNLOAD_AT.date() - now.date()).days
-    span = f"{days}天" if days else "今天"
-    return f"\n距离预下载还有\n{span}"
+    days = (predownload_at.date() - now.date()).days
+    # 当天不能接在「还有」后面（会变成「距离预下载还有就是今天」），单独出一行完整的话
+    if days <= 0:
+        return "\n预下载就是今天开启"
+    return f"\n距离预下载还有\n{days}天"
 
 
-def build_countdown_text(now: datetime | None = None, detailed: bool = False) -> str:
+def build_countdown_text(
+    now: datetime | None = None,
+    detailed: bool = False,
+    server_open_at: datetime | None = None,
+    predownload_at: datetime | None = None,
+) -> str:
     """生成开服倒计时文案（下一行附带预下载提示）。
 
     开服后改为「恭喜星布谷地开服：N 天」，开服当天算第 1 天。
+    两个时间点没传时用默认值（对应配置项没填/填错的情况）。
     """
-    now = now or datetime.now(SERVER_OPEN_AT.tzinfo)
-    left = int((SERVER_OPEN_AT - now).total_seconds())
+    server_open_at = server_open_at or SERVER_OPEN_AT
+    predownload_at = predownload_at or PREDOWNLOAD_AT
+    now = now or datetime.now(BEIJING_TZ)
+    left = int((server_open_at - now).total_seconds())
     if left <= 0:
-        days = (now.date() - SERVER_OPEN_AT.date()).days + 1
+        days = (now.date() - server_open_at.date()).days + 1
         return f"\n恭喜星布谷地开服：{days}天"
-    span = format_remaining_span(left, now, SERVER_OPEN_AT, detailed)
+    span = format_remaining_span(left, now, server_open_at, detailed)
     text = f"\n距离星布谷地开服还有\n{span}"
     # 剩余不足 3 小时时，多提醒一句可能提前开服
     if left < COUNTDOWN_SECONDS_BEFORE_HINT:
         text += "\n可能会提前开服哦~"
-    return text + build_predownload_text(now)
+    show_until = server_open_at - timedelta(seconds=COUNTDOWN_SECONDS_BEFORE_HINT)
+    return text + build_predownload_text(now, predownload_at, show_until)
 
 
 @register("astrbot_plugin_petitplanet_guide_x_x_xxx", "spica", "星布谷地漫游指北", "1.2.0 beta2")
@@ -527,9 +563,19 @@ class MyPlugin(Star):
         """开服倒计时：/倒计时（文字 + 一张随机 GIF 表情包）；/倒计时 详细 精确到秒"""
         # 可选参数「详细」：剥掉指令头后，认中英文若干写法，其它参数当没写
         arg = COUNTDOWN_CMD_PREFIX.sub("", event.message_str).strip()
+        # 时间点可在插件配置里改（countdown_server_open_at / countdown_predownload_at）
+        server_open_at, predownload_at = self._countdown_times()
         # 不走 markdown 富文本：带图片的消息本来就会被平台剥掉 markdown 字段，
         # 直接用「纯文字 + 富媒体图片」，图片排在文字下方。
-        parts: list = [Plain(build_countdown_text(detailed=is_detailed_arg(arg)))]
+        parts: list = [
+            Plain(
+                build_countdown_text(
+                    detailed=is_detailed_arg(arg),
+                    server_open_at=server_open_at,
+                    predownload_at=predownload_at,
+                )
+            )
+        ]
         image_path = self._pick_countdown_image()
         if image_path:
             parts.append(Image.fromFileSystem(image_path))
@@ -539,6 +585,16 @@ class MyPlugin(Star):
             logger.error(f"发送倒计时失败：{e}")
         event.stop_event()
         yield
+
+    def _countdown_times(self) -> tuple[datetime, datetime]:
+        """读配置里的开服/预下载时间；没填或格式不对就用默认值。"""
+        server_open_at = parse_config_datetime(
+            self.config.get("countdown_server_open_at")
+        ) or SERVER_OPEN_AT
+        predownload_at = parse_config_datetime(
+            self.config.get("countdown_predownload_at")
+        ) or PREDOWNLOAD_AT
+        return server_open_at, predownload_at
 
     def _pick_countdown_image(self) -> str | None:
         """从 assets/countdown 里随机抽一张 GIF 配图；目录缺失或为空时返回 None。"""
