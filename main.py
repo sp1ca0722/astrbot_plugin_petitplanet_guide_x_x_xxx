@@ -322,9 +322,11 @@ def build_predownload_text(
     if now >= predownload_at:
         return "\n预下载已经开启！"
     days = (predownload_at.date() - now.date()).days
-    # 当天不能接在「还有」后面（会变成「距离预下载还有就是今天」），单独出一行完整的话
+    # 当天/次日不能接在「还有」后面（会变成「距离预下载还有就是今天」），单独出一行完整的话
     if days <= 0:
-        return "\n预下载就是今天开启"
+        return "\n预下载开启就是今天！"
+    if days == 1:
+        return "\n预下载开启就是明天！"
     return f"\n距离预下载还有\n{days}天"
 
 
@@ -346,8 +348,13 @@ def build_countdown_text(
     if left <= 0:
         days = (now.date() - server_open_at.date()).days + 1
         return f"\n恭喜星布谷地开服：{days}天"
-    span = format_remaining_span(left, now, server_open_at, detailed)
-    text = f"\n距离星布谷地开服还有\n{span}"
+    days_left = (server_open_at.date() - now.date()).days
+    # 只剩 1 天时「还有1天」读着别扭，换成完整的一句
+    if not detailed and left >= COUNTDOWN_SECONDS_PER_DAY and days_left == 1:
+        text = "\n星布谷地开服就是明天"
+    else:
+        span = format_remaining_span(left, now, server_open_at, detailed)
+        text = f"\n距离星布谷地开服还有\n{span}"
     # 剩余不足 3 小时时，多提醒一句可能提前开服
     if left < COUNTDOWN_SECONDS_BEFORE_HINT:
         text += "\n可能会提前开服哦~"
