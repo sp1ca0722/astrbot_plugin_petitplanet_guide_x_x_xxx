@@ -99,9 +99,12 @@ FLOWER_CMD_PREFIX = re.compile(
 COMBO_CMD_PREFIX = re.compile(
     r"^\s*/?\s*(?:花组合|flowercombo)(?![A-Za-z0-9_])[\s:：]*", re.IGNORECASE
 )
-# 菜谱卡片指令前缀，剥掉 “/卡片”“/card”“/菜谱卡片” 这类头
+# 菜谱卡片指令前缀，剥掉 “/卡片”“/card”“/菜谱卡片”“/食谱”“/菜谱” 这类头。
+# 注意备选分支的顺序：「菜谱卡片」必须排在「菜谱」前面，
+# 否则 /菜谱卡片 会先被「菜谱」吃掉，剩下「卡片」当成菜名。
 CARD_CMD_PREFIX = re.compile(
-    r"^\s*/?\s*(?:card|菜谱卡片|卡片)(?![A-Za-z0-9_])[\s:：]*", re.IGNORECASE
+    r"^\s*/?\s*(?:recipe|card|菜谱卡片|卡片|菜谱|食谱)(?![A-Za-z0-9_])[\s:：]*",
+    re.IGNORECASE,
 )
 
 # 开服倒计时指令前缀，剥掉 “/倒计时”“/countdown” 这类头，剩下的就是可选参数
@@ -351,7 +354,7 @@ def build_countdown_text(
     days_left = (server_open_at.date() - now.date()).days
     # 只剩 1 天时「还有1天」读着别扭，换成完整的一句
     if not detailed and left >= COUNTDOWN_SECONDS_PER_DAY and days_left == 1:
-        text = "\n星布谷地开服就是明天"
+        text = "\n星布谷地开服就是明天！"
     else:
         span = format_remaining_span(left, now, server_open_at, detailed)
         text = f"\n距离星布谷地开服还有\n{span}"
@@ -736,9 +739,9 @@ class MyPlugin(Star):
         event.stop_event()
         yield
 
-    # alias 同时保留「卡片」和「菜谱卡片」：按钮里填的是 /卡片 菜名，
-    # 若只留「菜谱卡片」按钮就会被填成一条不存在的指令（点了没反应）。
-    @filter.command("card", alias={'卡片', '菜谱卡片'})
+    # 触发词包含「卡片」：按钮里填的是 /卡片 菜名，缺了它按钮会被填成一条不存在的指令（点了没反应）。
+    # 「recipe / 菜谱 / 食谱」是从原 /recipe 指令并过来的（原指令已注释掉，见文件末尾）。
+    @filter.command("card", alias={'卡片', '菜谱卡片', 'recipe', '菜谱', '食谱'})
     async def card(self, event: AstrMessageEvent):
         """渲染菜谱卡片图片：/卡片 菜名（渲染失败时退化成文本结果）"""
         target = CARD_CMD_PREFIX.sub("", event.message_str).strip()
@@ -1167,7 +1170,11 @@ class MyPlugin(Star):
 
     # ---- /卡片 具体实现结束 ----
 
-    @filter.command("recipe", alias={'菜谱', '食谱'})
+    # ---- 原 /recipe（/菜谱、/食谱）指令 ----
+    # 它的触发词已全部并入 /卡片（见 card 的 alias），所以这里只注释掉注册装饰器：
+    # 指令不再生效，方法体保留，日后若想拆回「纯文本查法」直接取消下面一行注释即可。
+    # 保留原因：card 渲染失败时会调 _build_reply 作为文本兜底，这段发送逻辑也可复用。
+    # @filter.command("recipe", alias={'菜谱', '食谱'})
     async def cuisine(self, event: AstrMessageEvent):
         """查询菜谱：/recipe 菜名"""
         # 输入内容来自 message_str；剥掉指令前缀（含别名「菜谱」），兼容不剥的情况
@@ -1193,10 +1200,9 @@ class MyPlugin(Star):
         """查询菜谱帮助：/helpme"""
         text = (
             "### 使用帮助\n\n"
-            "`/食谱 菜名`(可模糊搜索)\n"
-            "- 返回这道菜的食材和做法\n\n"
             "`/卡片 菜名`(可模糊搜索)\n"
-            "- 把这道菜渲染成图片卡片\n\n"
+            "- 把这道菜渲染成图片卡片\n"
+            "- 也可以用 /食谱、/菜谱\n\n"
             "`/倒计时`\n"
             "- 距离星布谷地开服/预下载还有多久\n\n"
             "`/倒计时 详细`\n"
