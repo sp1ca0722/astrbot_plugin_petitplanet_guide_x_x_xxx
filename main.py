@@ -73,7 +73,11 @@ CARD_OUTPUT_EXT = ".jpg"  # 渲染产物扩展名，要与上面的 Content-Type
 CARD_MEDIA_MAX_BYTES = 10 * 1024 * 1024  # 官方单张上限
 CARD_BUTTON_PER_ROW = 1  # 一菜一行：整行宽度的按钮更容易点，可读性也好
 CARD_BUTTON_MAX_ROWS = 3  # 最多 3 行（官方上限是每行 5 个、最多 5 行）
-CARD_BUTTON_LABEL_MAX = 20  # 一菜一行时横向够宽，不容易截断，放宽到 20 字
+CARD_BUTTON_LABEL_MAX = 10  # ⚠️ 官方接口硬限制：按钮 label「最多 10 字符」，超了整条消息会被拒
+# 花配方的按钮单独排版（不受卡片那套影响）：花名短（最长 7 字），一行两个更紧凑。
+# 每行 2 个 × 最多 3 行 = 最多 6 个父母花按钮（杂交最多只有 2 个，够用）。
+FLOWER_BUTTON_PER_ROW = 2
+FLOWER_BUTTON_MAX_ROWS = 3
 # 素材引用缓存条数上限。官方配额是 100 张，而菜有 104 道，留点余量取 90。
 # 缓存落盘（media_cache.json）：qqbot-media 引用有效期是 90 天（滑动），
 # 存到磁盘后插件重启也不用重新上传，直接省掉 prepare/PUT/complete 约 1.45s。
@@ -81,6 +85,22 @@ CARD_MEDIA_CACHE_MAX = 90
 MEDIA_CACHE_FILE = "media_cache.json"
 # 卡片输出倍数：0.8 → 画布 911x736 出图 729x589，群里刷屏不至于太大
 CARD_RENDER_SCALE = 0.8
+
+# 「/花配方 <品类> 全部」：显式列出整个品类（也接受「所有」「整类」）。
+# 一般的品类名直接写就够了，这个入口主要用于「和花名撞名的品类」想强制列整类时。
+FLOWER_ALL_FLAGS = {"全部", "所有", "整类"}
+
+# 花名别名：输入 → 表里真实的花名。
+# 「紫罗兰」既是品类名、又是紫罗兰族里一朵基础花的名字，光靠模糊匹配分不开
+# （两者相似度都是 1.0，会走「列整类」分支）。
+# 而查整族远比查那一朵常见，所以把品类名的优先权留给「列整类」，
+# 单看那一朵改用「紫紫罗兰」——这个写法也符合游戏语义：
+# 配方里「紫」指的就是紫罗兰本体，直拼会得到不存在的「紫紫罗兰」（见 _flower_full_name）。
+FLOWER_NAME_ALIASES = {"紫紫罗兰": "紫罗兰"}
+# 反向表：真实花名 → 该用哪个词去查它。
+# 用于生成按钮：按钮文字显示「紫罗兰」，但点击后要填入「/花配方 紫紫罗兰」，
+# 否则会走品类分支列出整个紫罗兰族，而不是那一朵。
+FLOWER_QUERY_TERMS = {real: alias for alias, real in FLOWER_NAME_ALIASES.items()}
 
 # render.py 的模块缓存（按文件路径加载，见 load_render_module）
 _RENDER_MODULE = None
@@ -365,7 +385,7 @@ def build_countdown_text(
     return text + build_predownload_text(now, predownload_at, show_until)
 
 
-@register("astrbot_plugin_petitplanet_guide_x_x_xxx", "spica", "星布谷地漫游指北", "1.2.0 beta2")
+@register("astrbot_plugin_petitplanet_guide_x_x_xxx", "spica", "星布谷地漫游指北", "1.2.0")
 class MyPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -558,8 +578,108 @@ class MyPlugin(Star):
     async def flower(self, event: AstrMessageEvent):
         """查询花配方：/花配方 花名 或品类（品类列出整类配方），也可 /花配方 品类 品质（如：/花配方 百合 蓝）"""
         target = FLOWER_CMD_PREFIX.sub("", event.message_str).strip()
-        text = self._render(await self._build_flower_reply(target))
-        yield event.plain_result(text)
+        text = await self._build_flower_reply(target)
+
+        # 查的是单朵花、且它的父母还有配方可查 → 在消息下面挂按钮。
+        # 例：黑绒百合 = 紫霞百合 ⊗ 紫霞百合，用户往往不知道紫霞百合怎么来的。
+        # 花名短，用自己的一套排版（一行两个），不受卡片那套一菜一行的配置影响。
+        parents = self._flower_parent_candidates(
+            target, limit=FLOWER_BUTTON_PER_ROW * FLOWER_BUTTON_MAX_ROWS
+        )
+        if parents and self._platform_mode() == MODE_QQ_OFFICIAL:
+            client = self._get_qq_client(event)
+            # 按钮文字用花名，但 data 里的查询词要过一遍 FLOWER_QUERY_TERMS：
+            # 「紫罗兰」既是品类名又是花名，直接填 /花配方 紫罗兰 会列出整族，
+            # 所以那一朵要填成 /花配方 紫紫罗兰。
+            keyboard = self._build_keyboard(
+                [
+                    (name, f"/花配方 {FLOWER_QUERY_TERMS.get(name, name)}")
+                    for name in parents
+                ],
+                per_row=FLOWER_BUTTON_PER_ROW,
+                max_rows=FLOWER_BUTTON_MAX_ROWS,
+            )
+            if client is not None and keyboard:
+                # 不加任何提示语：按钮直接挂在正文下面，一看就知道是父母花
+                try:
+                    await self._post_markdown(event, client, text, keyboard)
+                    event.stop_event()
+                    yield
+                    return
+                except Exception as e:
+                    # 发按钮失败不影响主功能，退回纯文本
+                    logger.error(f"发送花配方（带按钮）失败，改用纯文本：{e}")
+
+        yield event.plain_result(self._render(text))
+
+    def _flower_parent_candidates(self, target: str, limit: int = 6) -> list:
+        """取出这次查询里「父母花」的名字，用来做按钮；没有可点的就返回空列表。
+
+        唯一不给按钮的情况是「列整类」（/花配方 百合）：那种一次列十几条配方，
+        正文已经把整类配方都列全了，再挂按钮既刷屏又没有新信息。
+        其余情况都给：
+        - 单朵花（/花配方 紫霞百合）
+        - 品类 + 品质（/花配方 冰凌花 金、/花配方 百合 蓝）→ 命中几朵就把它们的父母都收进来
+        去重后按配方里出现的先后排序，最多 limit 个（受按钮行数上限约束）。
+        """
+        rows = self._flower_resolve_rows(target)
+        if not rows:
+            return []
+
+        known = set(self._flower_names)
+        picked, seen = [], set()
+        for row in rows:
+            category = str(row[0]).strip()
+            name = str(row[1]).strip()
+            color1 = "" if pd.isna(row[3]) else str(row[3]).strip()
+            color2 = "" if pd.isna(row[4]) else str(row[4]).strip()
+            if not color1 or not color2:
+                continue  # 基础花 / 占位行，没有杂交父母
+            for color in (color1, color2):
+                full = self._flower_full_name(color, category)
+                # 排除自己（自交时父母就是本花）和表里不存在的名字
+                if full == name or full in seen or full not in known:
+                    continue
+                seen.add(full)
+                picked.append(full)
+        return picked[:limit]
+
+    def _flower_resolve_rows(self, target: str) -> list:
+        """把输入解析成「这次查询会展示的那几行花数据」；列整类或匹配不上时返回空列表。
+
+        /花配方 的三种查法在这里统一判断（与 _build_flower_reply 的分派规则保持一致）：
+        - 单个词：先查别名表（「紫紫罗兰」→ 紫罗兰那一朵），
+          再比品类分与花名分；判为品类 = 列整类 → 返回空（调用方据此不给按钮）
+        - 两个词（品类 + 品质）：返回该品质的所有花，可能 1 朵也可能多朵；
+          「全部/所有/整类」等于列整类 → 返回空
+        """
+        if not target or not self._flower_rows:
+            return []
+
+        parts = target.split()
+        if len(parts) == 2:
+            cat = self._flower_category(parts[0])
+            if cat is None or parts[1] in FLOWER_ALL_FLAGS:
+                return []
+            return [
+                row
+                for row in self._flower_rows
+                if str(row[0]).strip() == cat and str(row[2]).strip() == parts[1]
+            ]
+
+        # 别名优先（「紫紫罗兰」→ 那一朵，而不是整个品类）
+        alias = self._flower_alias_row(target)
+        if alias is not None:
+            return [alias]
+
+        cat_score, cat = self._flower_best_category(target)
+        flower_score, best_pos = self._flower_best_flower(target)
+        # 品类分更高 = 列整类，不是某一朵（唯一不给按钮的情况）
+        if cat is not None and cat_score >= FLOWER_CUTOFF and cat_score >= flower_score:
+            return []
+        if flower_score < FLOWER_CUTOFF:
+            return []
+        return [self._flower_rows[best_pos]]
 
     @filter.command("flowercombo", alias={'花组合'})
     async def flowercombo(self, event: AstrMessageEvent):
@@ -924,36 +1044,53 @@ class MyPlugin(Star):
             lines += ["", "**或是其他的菜？**"]
         return "\n".join(lines)
 
-    def _card_keyboard(self, candidates: list) -> dict | None:
-        """把候选菜名做成「指令按钮」（action.type=2：点击后自动在输入框插入 @bot + data）。"""
-        if not candidates:
+    def _build_keyboard(
+        self,
+        items: list,
+        per_row: int | None = None,
+        max_rows: int | None = None,
+    ) -> dict | None:
+        """把 (按钮文字, 点击后填入的指令) 列表做成「指令按钮」。
+
+        action.type=2 是「指令按钮」：点击后自动在输入框插入 @bot + data，用户再发出去即可。
+        布局默认用 CARD_BUTTON_PER_ROW / CARD_BUTTON_MAX_ROWS（一菜一行、最多 3 行）；
+        花配方传自己的 FLOWER_BUTTON_PER_ROW（一行两个）。
+        ⚠️ 官方硬限制：label ≤10 字符、每行 ≤5 个、每行数 × 行数 ≤25，超了消息会被拒。
+        """
+        if not items:
             return None
+        cols = per_row or CARD_BUTTON_PER_ROW
+        rows_cap = max_rows or CARD_BUTTON_MAX_ROWS
         buttons = []
-        for index, name in enumerate(candidates):
-            label = name
-            if len(label) > CARD_BUTTON_LABEL_MAX:
-                label = label[: CARD_BUTTON_LABEL_MAX - 1] + "…"
+        for index, (label, command) in enumerate(items):
+            text = str(label)
+            if len(text) > CARD_BUTTON_LABEL_MAX:
+                text = text[: CARD_BUTTON_LABEL_MAX - 1] + "…"
             buttons.append(
                 {
-                    "id": f"dish{index}",
+                    "id": f"btn{index}",
                     "render_data": {
-                        "label": label,
-                        "visited_label": label,
+                        "label": text,
+                        "visited_label": text,
                         "style": 1,
                     },
                     "action": {
                         "type": 2,  # 指令按钮：自动在输入框插入 @bot + data
                         "permission": {"type": 2},  # 所有人可点
-                        "data": f"/卡片 {name}",
+                        "data": command,
                         "unsupport_tips": "当前QQ版本不支持按钮，请升级",
                     },
                 }
             )
         rows = [
-            {"buttons": buttons[i : i + CARD_BUTTON_PER_ROW]}
-            for i in range(0, len(buttons), CARD_BUTTON_PER_ROW)
-        ][:CARD_BUTTON_MAX_ROWS]
+            {"buttons": buttons[i : i + cols]}
+            for i in range(0, len(buttons), cols)
+        ][:rows_cap]
         return {"content": {"rows": rows}} if rows else None
+
+    def _card_keyboard(self, candidates: list) -> dict | None:
+        """候选菜 → 按钮（点了查同一道菜的卡片）。"""
+        return self._build_keyboard([(name, f"/卡片 {name}") for name in candidates])
 
     async def _post_markdown(
         self,
@@ -1195,22 +1332,21 @@ class MyPlugin(Star):
         event.stop_event()
         yield
 
-    @filter.command("helpme", alias={'帮助'})
+    @filter.command("helpxbgd", alias={'帮助'})
     async def help(self, event: AstrMessageEvent):
-        """查询菜谱帮助：/helpme"""
+        """查询菜谱帮助：/helpxbgd"""
         text = (
             "### 使用帮助\n\n"
-            "`/卡片 菜名`(可模糊搜索)\n"
-            "- 把这道菜渲染成图片卡片\n"
-            "- 也可以用 /食谱、/菜谱\n\n"
+            "`/菜谱 <菜名>`(可模糊搜索)\n"
+            "- /菜谱 和煦花果茶\n"
+            "`/花配方 <花名>`\n"
+            "- /花配方 百合\n"
+            "`/花组合 <花名> <花色1> <花色2>`\n"
+            "- /花组合 百合 白 黄\n"
             "`/倒计时`\n"
             "- 距离星布谷地开服/预下载还有多久\n\n"
             "`/倒计时 详细`\n"
             "- 同上，精确到秒\n\n"
-#            "`/菜详情 菜名`(可模糊搜索)\n"
-#            "- 返回这道菜具体信息\n"
-            "`/许愿 许愿内容`\n"
-            "- 可以进行对bot功能的许愿（）"
         )
         yield event.plain_result(self._render(text))
 
@@ -1333,10 +1469,15 @@ class MyPlugin(Star):
         return self._flower_single_reply(target)
 
     def _flower_quality_reply(self, category_text: str, quality: str) -> str:
-        """「品类 + 品质」查询：先模糊匹配品类（「大花马齿」→「大花马齿苋」），再列该品质的花。"""
+        """「品类 + 品质」查询：先模糊匹配品类（「大花马齿」→「大花马齿苋」），再列该品质的花。
+
+        品质位置也接受「全部 / 所有 / 整类」，等价于列整个品类。
+        """
         cat = self._flower_category(category_text)
         if cat is None:
             return f"根本没有这种花"
+        if quality in FLOWER_ALL_FLAGS:
+            return self._build_flower_list(cat)
         hits = [
             row
             for row in self._flower_rows
@@ -1354,7 +1495,16 @@ class MyPlugin(Star):
         所以品类、花名各取最相似项，谁分高听谁的：
         「百合」品类分 1.0 > 花名分（「紫霞百合」≈0.67）→ 列整类；
         「紫霞百合」花名分 1.0 > 品类分（品类「百合」≈0.67）→ 查单朵。
+
+        纯比分数有个死角：品类的名字恰好也是该品类里一朵花的名字（紫罗兰）。
+        这时两者都是 1.0，`>=` 会让它走品类分支。
+        因为查整族远比查那一朵常见，这里**保留品类优先**；
+        想单看那一朵请用别名「紫紫罗兰」（见 FLOWER_NAME_ALIASES）。
         """
+        alias = self._flower_alias_row(target)
+        if alias is not None:
+            return self._format_flower_row(alias)
+
         cat_score, cat = self._flower_best_category(target)
         flower_score, best_pos = self._flower_best_flower(target)
 
@@ -1363,6 +1513,22 @@ class MyPlugin(Star):
         if flower_score >= FLOWER_CUTOFF:
             return self._format_flower_row(self._flower_rows[best_pos])
         return "根本没有这种花，或者没有输入完整"
+
+    def _flower_alias_row(self, text: str) -> list | None:
+        """输入命中别名表时返回表里对应的那一行，否则返回 None。
+
+        目前只有「紫紫罗兰 → 紫罗兰」：品类名与花名撞名时，用别名指定那一朵。
+        """
+        key = base_name(text)
+        if not key:
+            return None
+        real = FLOWER_NAME_ALIASES.get(key)
+        if not real:
+            return None
+        for pos, name in enumerate(self._flower_names):
+            if name == real:
+                return self._flower_rows[pos]
+        return None
 
     def _format_flower_row(self, raw_row: list) -> str:
         """把一行花数据格式化成「(品质)花名：\n父本1 ⊗/× 父本2\n→ 花名」；白品质不标品质。"""
@@ -1538,7 +1704,7 @@ class MyPlugin(Star):
         api_key = os.environ.get("DEEPSEEK_API_KEY")
         if not api_key:
             logger.error("缺少环境变量 DEEPSEEK_API_KEY，无法调用 AI 兜底")
-            return "没有这道菜哦，也不知道它要什么食材……（请管理员配置 DEEPSEEK_API_KEY）"
+            return "根本没有这道菜"
 
         client = AsyncOpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
