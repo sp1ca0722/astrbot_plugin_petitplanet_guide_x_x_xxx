@@ -385,7 +385,7 @@ def build_countdown_text(
     return text + build_predownload_text(now, predownload_at, show_until)
 
 
-@register("astrbot_plugin_petitplanet_guide_x_x_xxx", "spica", "星布谷地漫游指北", "1.2.0")
+@register("astrbot_plugin_petitplanet_guide_x_x_xxx", "spica", "星布谷地漫游指北", "1.2.1")
 class MyPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig | None = None):
         super().__init__(context)
@@ -859,11 +859,12 @@ class MyPlugin(Star):
         event.stop_event()
         yield
 
-    # 触发词包含「卡片」：按钮里填的是 /卡片 菜名，缺了它按钮会被填成一条不存在的指令（点了没反应）。
-    # 「recipe / 菜谱 / 食谱」是从原 /recipe 指令并过来的（原指令已注释掉，见文件末尾）。
+    # 候选菜按钮里填的是「/菜谱 菜名」，所以 alias 必须含「菜谱」；
+    # 同时保留「卡片 / 菜谱卡片 / recipe / 食谱」兼容旧习惯，缺了任何一个都会出现
+    # 「按钮填入了不存在的指令 → 点了没反应」。
     @filter.command("card", alias={'卡片', '菜谱卡片', 'recipe', '菜谱', '食谱'})
     async def card(self, event: AstrMessageEvent):
-        """渲染菜谱卡片图片：/卡片 菜名（渲染失败时退化成文本结果）"""
+        """渲染菜谱卡片图片：/菜谱 菜名（也接受 /卡片、/recipe、/食谱；渲染失败时退化成文本结果）"""
         target = CARD_CMD_PREFIX.sub("", event.message_str).strip()
         # 先算一次匹配，拿到「可能还想要的其它菜」；精确命中时没有候选
         row, best_score, matched = (
@@ -1089,8 +1090,12 @@ class MyPlugin(Star):
         return {"content": {"rows": rows}} if rows else None
 
     def _card_keyboard(self, candidates: list) -> dict | None:
-        """候选菜 → 按钮（点了查同一道菜的卡片）。"""
-        return self._build_keyboard([(name, f"/卡片 {name}") for name in candidates])
+        """候选菜 → 按钮（点了查同一道菜的卡片）。
+
+        填入的是「/菜谱 菜名」而不是「/卡片 菜名」：对使用者来说「菜谱」更直观。
+        两者都注册在 card 的 alias 里，且 CARD_CMD_PREFIX 都会剥掉，效果完全一样。
+        """
+        return self._build_keyboard([(name, f"/菜谱 {name}") for name in candidates])
 
     async def _post_markdown(
         self,
@@ -1727,7 +1732,7 @@ class MyPlugin(Star):
             )
         except Exception as e:
             logger.error(f"调用 DeepSeek 失败：{e}")
-            return "没有这道菜哦，查询服务暂时有点问题，稍后再试试。"
+            return "暂时还没有收录这道菜，要`@丝佩卡`要他今天晚上把菜谱更新一下哦。"
 
         return response.choices[0].message.content or "没有这道菜哦。"
 
